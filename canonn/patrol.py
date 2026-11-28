@@ -660,37 +660,41 @@ class CanonnPatrol(Frame):
         SystemsOvireden = []
         # Set your BGS override link(tsv)
         url = "https://docs.google.com/spreadsheets/d/e/2PACX-1vTqwb4MYDrfSuBzRRGpA3R1u0kzKzSPuPBudVukWm4_Ti9G9KPaW2hWdwxwOJ2vHybywVOb-O2-tTBH/pub?gid=0&single=true&output=tsv"
-        with closing(requests.get(url, stream=True)) as r:
-            reader = csv.reader(r.content.decode("utf-8").splitlines(), delimiter="\t")
-            next(reader)
-            for row in reader:
+        try:
+            with closing(requests.get(url, stream=True, timeout=10)) as r:
+                reader = csv.reader(r.content.decode("utf-8").splitlines(), delimiter="\t")
+                next(reader)
+                for row in reader:
 
-                system, x, y, z, TINF, TFAC, Description = row
-                instructions = Description.format(TFAC, TINF)
-                # SystemsOvireden = []
+                    system, x, y, z, TINF, TFAC, Description = row
+                    instructions = Description.format(TFAC, TINF)
+                    # SystemsOvireden = []
 
-                if system != "":
-                    try:
-                        BGSOveride.append(
-                            newPatrol(
-                                "BGSO",
-                                system,
-                                (float(x), float(y), float(z)),
-                                instructions,
-                                None,
-                                None,
+                    if system != "":
+                        try:
+                            BGSOveride.append(
+                                newPatrol(
+                                    "BGSO",
+                                    system,
+                                    (float(x), float(y), float(z)),
+                                    instructions,
+                                    None,
+                                    None,
+                                )
                             )
-                        )
-                        SystemsOvireden.append(system)
-                    except:
-                        Debug.logger.error(
-                            "patrol {},{},{},{},{},{},{},{}".format(
-                                "BGSO", system, x, y, z, instructions, None, None
+                            SystemsOvireden.append(system)
+                        except:
+                            Debug.logger.error(
+                                "patrol {},{},{},{},{},{},{},{}".format(
+                                    "BGSO", system, x, y, z, instructions, None, None
+                                )
                             )
-                        )
-                else:
-                    Debug.logger.error("Patrol contains blank lines")
-                # Debug.logger.debug(BGSOveride)
+                    else:
+                        Debug.logger.error("Patrol contains blank lines")
+                    # Debug.logger.debug(BGSOveride)
+        except requests.exceptions.RequestException as e:
+            Debug.logger.error(f"Failed to fetch BGS override patrol: {e}")
+
         return BGSOveride, SystemsOvireden
 
     def getBGSPatrol(self, bgs, BGSOSys):
@@ -715,7 +719,12 @@ class CanonnPatrol(Frame):
         patrol = []
 
         url = "https://elitebgs.app/frontend/factions?name={}".format(faction)
-        j = requests.get(url).json()
+        try:
+            j = requests.get(url, timeout=10).json()
+        except requests.exceptions.RequestException as e:
+            Debug.logger.error(f"Failed to fetch faction data: {e}")
+            return patrol
+
         if j:
             for bgs in j.get("docs")[0].get("faction_presence"):
                 patrol.append(self.getBGSPatrol(bgs, BGSOSys))
@@ -760,7 +769,13 @@ class CanonnPatrol(Frame):
 
         Debug.logger.debug("getting patrol {}".format(newurl))
 
-        with closing(requests.get(newurl)) as r:
+        try:
+            r = requests.get(newurl, timeout=10)
+        except requests.exceptions.RequestException as e:
+            Debug.logger.error(f"Failed to fetch json patrol {newurl}: {e}")
+            return canonnpatrol
+
+        with closing(r) as r:
             if not r.status_code == requests.codes.ok:
                 Debug.logger.error(json.dumps(newurl))
                 headers = r.headers
@@ -810,7 +825,13 @@ class CanonnPatrol(Frame):
     def getTsvPatrol(self, url):
         canonnpatrol = []
 
-        with closing(requests.get(url, stream=True)) as r:
+        try:
+            r = requests.get(url, stream=True, timeout=10)
+        except requests.exceptions.RequestException as e:
+            Debug.logger.error(f"Failed to fetch tsv patrol {url}: {e}")
+            return canonnpatrol
+
+        with closing(r) as r:
             reader = csv.reader(r.content.decode("utf-8").splitlines(), delimiter="\t")
             next(reader)
             for row in reader:
@@ -851,7 +872,13 @@ class CanonnPatrol(Frame):
         c = 0
 
         url = "https://docs.google.com/spreadsheets/d/e/2PACX-1vQsi1Vbfx4Sk2msNYiqo0PVnW3VHSrvvtIRkjT-JvH_oG9fP67TARWX2jIjehFHKLwh4VXdSh0atk3J/pub?gid=0&single=true&output=tsv"
-        with closing(requests.get(url, stream=True)) as r:
+        try:
+            r = requests.get(url, stream=True, timeout=10)
+        except requests.exceptions.RequestException as e:
+            Debug.logger.error(f"Failed to fetch Canonn patrol list: {e}")
+            return canonnpatrol
+
+        with closing(r) as r:
             reader = csv.reader(r.content.decode("utf-8").splitlines(), delimiter="\t")
             next(reader)
             for row in reader:
@@ -1066,7 +1093,7 @@ class CanonnPatrol(Frame):
             plug.show_error("Canonn: Failed to fetch GMP POIs")
 
         try:
-            gr = requests.get("https://edastro.com/gec/json/all")
+            gr = requests.get("https://edastro.com/gec/json/all", timeout=10)
             gr.encoding = "utf-8"
             gecentries = gr.json()
 
@@ -1319,9 +1346,13 @@ class CanonnPatrol(Frame):
         Debug.logger.debug("triggered")
         # autosubmit the form -- allowing for google forms
         if self.nearest.get("url"):
-            j = requests.get(
-                self.nearest.get("url").replace("viewform", "formResponse")
-            )
+            try:
+                requests.get(
+                    self.nearest.get("url").replace("viewform", "formResponse"),
+                    timeout=10,
+                )
+            except requests.exceptions.RequestException as e:
+                Debug.logger.error(f"Failed to autosubmit form: {e}")
         self.patrol_next(None)
 
     def closest(self, message, x, y, z, ship, odyssey):

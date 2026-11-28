@@ -155,7 +155,14 @@ class CanonnNews(Frame):
         if self.isvisible:
 
             Debug.logger.debug("Fetching News")
-            r = requests.get(DEFAULT_NEWS_URL)
+            try:
+                r = requests.get(DEFAULT_NEWS_URL, timeout=10)
+                r.raise_for_status()
+            except requests.exceptions.RequestException as e:
+                Debug.logger.error(f"News download failed: {e}")
+                self.minutes = 5  # back off instead of retrying every cycle
+                return
+
             r.encoding = 'utf-8'
             self.news_data = r.json()
 
