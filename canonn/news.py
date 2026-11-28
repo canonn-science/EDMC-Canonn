@@ -25,7 +25,7 @@ import datetime
 
 REFRESH_CYCLES = 60  # how many cycles before we refresh
 NEWS_CYCLE = 60 * 1000  # 60 seconds
-DEFAULT_NEWS_URL = 'https://canonn.science/wp-json/wp/v2/posts'
+DEFAULT_NEWS_URL = 'https://science.canonn.tech/feed.json'
 WRAP_LENGTH = 200
 
 
@@ -155,7 +155,7 @@ class CanonnNews(Frame):
         if self.isvisible:
 
             Debug.logger.debug("Fetching News")
-            r = requests.get("https://canonn.science/wp-json/wp/v2/posts")
+            r = requests.get(DEFAULT_NEWS_URL)
             r.encoding = 'utf-8'
             self.news_data = r.json()
 
