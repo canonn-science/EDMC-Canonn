@@ -20,7 +20,6 @@ import threading
 from canonn.debug import Debug
 from canonn.debug import debug, error
 import html
-import datetime
 
 
 REFRESH_CYCLES = 60  # how many cycles before we refresh
@@ -55,23 +54,17 @@ class NewsLink(HyperlinkLabel):
             wraplength=50,  # updated in __configure_event below
             anchor=tk.NW
         )
-        self.resized = False
-        self.lasttime = datetime.datetime.now()
+        self.last_wraplength = 50
         self.bind('<Configure>', self.__configure_event)
 
     def __configure_event(self, event):
         "Handle resizing."
 
-        difference = datetime.datetime.now() - self.lasttime
-        Debug.logger.debug("diff {}".format(difference.total_seconds()))
-        if difference.total_seconds() > 0.1:
-            self.resized = False
-
-        if not self.resized:
+        wraplength = event.width - 2
+        if wraplength != self.last_wraplength:
             Debug.logger.debug("News widget resize")
-            self.resized = True
-            self.configure(wraplength=event.width-2)
-            self.lasttime = datetime.datetime.now()
+            self.last_wraplength = wraplength
+            self.configure(wraplength=wraplength)
 
 
 class CanonnNews(Frame):
