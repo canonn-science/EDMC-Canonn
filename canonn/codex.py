@@ -40,15 +40,20 @@ import re
 from datetime import datetime
 
 
+def _parse_timestamp(ts):
+    # Accepts "2023-03-24 21:04:46+00", "...+0000", "...+00:00" and ISO "2026-10-22T00:07:43Z"
+    ts = ts.strip()
+    if ts.endswith("Z"):
+        ts = ts[:-1] + "+00:00"
+    ts = re.sub(r"([+-]\d{2})$", r"\1:00", ts)
+    ts = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", ts)
+    return datetime.fromisoformat(ts)
+
+
 def is_timestamp_older(timestamp1, timestamp2):
     try:
-        format_str = "%Y-%m-%d %H:%M:%S%z"
-        if len(timestamp1) == len("2023-03-24 21:04:46+00"):
-            timestamp1 = timestamp1 + "00"
-        if len(timestamp2) == len("2023-03-24 21:04:46+00"):
-            timestamp2 = timestamp2 + "00"
-        signal = datetime.strptime(timestamp1, format_str)
-        update = datetime.strptime(timestamp2, format_str)
+        signal = _parse_timestamp(timestamp1)
+        update = _parse_timestamp(timestamp2)
     except Exception as e:
         Debug.logger.error(e)
         return False
