@@ -36,7 +36,7 @@ from ttkHyperlinkLabel import HyperlinkLabel
 
 
 class ClientVersion:
-    ver = "7.8.2"
+    ver = "7.9.0"
     client_version = f"EDMC-Canonn.{ver}"
 
     @classmethod

@@ -1,13 +1,18 @@
 """
 3D Keplerian collision prediction, ported from canonn-signals'
-`orbital-relations.core.ts`. Replaces the old close_flypast() heuristic
-(apoapsis/periapsis-only, 2D, no phase check) with a real 3D orbit-plane
-crossing test plus a predicted contact date/window.
+`orbital-relations.core.ts`. Predicts contacts between bodies, and between
+bodies or rings and rings, for:
+
+- two objects orbiting the same parent
+- an object orbiting directly around a ringed body (rings only)
+- a binary member and whatever orbits alongside its barycentre, including the
+  members of a neighbouring binary (body to body only for the latter)
+
+Moons of planets are not matched against anything outside their planet.
 
 This is deliberately run off the Tkinter thread (see CollisionCalculator)
-and is cancellable via a threading.Event, since the coarse-grid + zoom-refine
-search is O(N^2) per sibling pair and can take a noticeable amount of wall
-time in pure Python.
+and is cancellable via a threading.Event, since the orbit search can take a
+noticeable amount of wall time in pure Python.
 """
 
 import heapq
@@ -20,23 +25,26 @@ from datetime import datetime, timezone
 from canonn.debug import Debug
 
 AU_KM = 149597870.7
+DAY_MS = 86400000.0
 
-# Sampling constants. The reference TypeScript implementation runs in a Web
-# Worker on a JS engine and uses larger sample counts (720 coarse orbit
-# samples, 2000 conjunction-scan samples, up to 300 conjunctions). We keep
-# the same coarse orbit sampling (cheap) but cap the conjunction march lower
-# since CPython is much slower at this than V8 and this still needs to
-# finish in a background thread within a reasonable time.
+# Coarse orbit sampling and refinement used to find how close two orbits pass
 ORBIT_COARSE_SAMPLES = 720
 ORBIT_REFINE_TOPK = 6
 ORBIT_REFINE_GRID = 4
 ORBIT_REFINE_ITERATIONS = 10
 
-CONJUNCTION_SCAN_SAMPLES = 2000
-CONJUNCTION_REFINE_SAMPLES = 500
-MAX_CONJUNCTIONS_SCANNED = 60
-EDGE_STEP_MS = 30_000.0
-EDGE_BISECT_ITERATIONS = 40
+# How far ahead contacts are searched for. Searches stop at the first contact
+MAX_SEARCH_DAYS = 30 * 365.25  # never look further than this
+MAX_CONJUNCTIONS = 60  # synodic periods, pairs sharing a parent
+MAX_SLOW_PERIODS = 300  # binary pairs ...
+MAX_FAST_PERIODS = 3333  # ... limited by their fastest orbit
+MAX_EVALUATIONS = 500_000  # per pair, for orbits that keep nearly touching
+
+MIN_STEP_MS = 30_000.0
+BISECT_ITERATIONS = 30
+
+# Ring dumps carry no thickness, Elite's rings are a little under 15km
+RING_THICKNESS_KM = 15.0
 
 
 def _clamp_eccentricity(e):
@@ -104,26 +112,21 @@ def _dist2(a, b):
     return dx * dx + dy * dy + dz * dz
 
 
-def min_orbit_distance_km(candidate_a, candidate_b, cancel_event):
+def min_orbit_distance_km(orbit_a, orbit_b, cancel_event):
     """
     Minimum distance (km) between the two orbit *curves*, independent of
     where each body currently sits in its orbit. Returns None if cancelled.
     """
+
+    def point(orbit, mean_anomaly):
+        return orbital_state_vector(
+            orbit["a"], orbit["e"], orbit["argp"],
+            orbit["inc"], orbit["node"], mean_anomaly,
+        )
+
     step_deg = 360.0 / ORBIT_COARSE_SAMPLES
-    pos_a = [
-        orbital_state_vector(
-            candidate_a["a"], candidate_a["e"], candidate_a["argp"],
-            candidate_a["inc"], candidate_a["node"], i * step_deg,
-        )
-        for i in range(ORBIT_COARSE_SAMPLES)
-    ]
-    pos_b = [
-        orbital_state_vector(
-            candidate_b["a"], candidate_b["e"], candidate_b["argp"],
-            candidate_b["inc"], candidate_b["node"], j * step_deg,
-        )
-        for j in range(ORBIT_COARSE_SAMPLES)
-    ]
+    pos_a = [point(orbit_a, i * step_deg) for i in range(ORBIT_COARSE_SAMPLES)]
+    pos_b = [point(orbit_b, j * step_deg) for j in range(ORBIT_COARSE_SAMPLES)]
 
     heap = []
     for i, pa in enumerate(pos_a):
@@ -166,17 +169,10 @@ def min_orbit_distance_km(candidate_a, candidate_b, cancel_event):
             local_ma, local_mb = ma, mb
             for di in range(-ORBIT_REFINE_GRID, ORBIT_REFINE_GRID + 1):
                 cand_ma = ma + di * step
-                pa = orbital_state_vector(
-                    candidate_a["a"], candidate_a["e"], candidate_a["argp"],
-                    candidate_a["inc"], candidate_a["node"], cand_ma,
-                )
+                pa = point(orbit_a, cand_ma)
                 for dj in range(-ORBIT_REFINE_GRID, ORBIT_REFINE_GRID + 1):
                     cand_mb = mb + dj * step
-                    pb = orbital_state_vector(
-                        candidate_b["a"], candidate_b["e"], candidate_b["argp"],
-                        candidate_b["inc"], candidate_b["node"], cand_mb,
-                    )
-                    d2 = _dist2(pa, pb)
+                    d2 = _dist2(pa, point(orbit_b, cand_mb))
                     if d2 < local_best:
                         local_best, local_ma, local_mb = d2, cand_ma, cand_mb
             ma, mb = local_ma, local_mb
@@ -187,140 +183,79 @@ def min_orbit_distance_km(candidate_a, candidate_b, cancel_event):
     return math.sqrt(best_overall)
 
 
-def _position_at_time(candidate, t_ms):
-    days_elapsed = (t_ms - candidate["epoch_ms"]) / 86400000.0
-    mean_anomaly = candidate["mean_anomaly0"] + (days_elapsed / candidate["period"]) * 360.0
-    return orbital_state_vector(
-        candidate["a"], candidate["e"], candidate["argp"],
-        candidate["inc"], candidate["node"], mean_anomaly,
-    )
-
-
-def separation_km(candidate_a, candidate_b, t_ms):
-    pa = _position_at_time(candidate_a, t_ms)
-    pb = _position_at_time(candidate_b, t_ms)
-    return math.sqrt(_dist2(pa, pb))
-
-
-def synodic_days(candidate_a, candidate_b):
-    try:
-        return 1.0 / abs(1.0 / candidate_a["period"] - 1.0 / candidate_b["period"])
-    except ZeroDivisionError:
-        return math.inf
-
-
-def _find_window_edge(candidate_a, candidate_b, contact_km, t_min, step_sign, bound_ms, cancel_event):
-    """Root-find the start (step_sign=-1) or end (step_sign=+1) of a contact
-    window: walk in EDGE_STEP_MS steps while still in contact, then bisect."""
-    x_in = 0.0
-    while True:
-        if cancel_event.is_set():
-            return t_min + step_sign * x_in
-        x_out = x_in + EDGE_STEP_MS
-        if x_out > bound_ms:
-            return t_min + step_sign * x_out
-        t_out = t_min + step_sign * x_out
-        if separation_km(candidate_a, candidate_b, t_out) <= contact_km:
-            x_in = x_out
-            continue
-        lo, hi = x_in, x_out
-        for _ in range(EDGE_BISECT_ITERATIONS):
-            mid = (lo + hi) / 2.0
-            t_mid = t_min + step_sign * mid
-            if separation_km(candidate_a, candidate_b, t_mid) <= contact_km:
-                lo = mid
-            else:
-                hi = mid
-        return t_min + step_sign * lo
-
-
-def _refine_minimum(candidate_a, candidate_b, center_ms, half_window_ms, samples, cancel_event):
-    best_t, best_sep = center_ms, separation_km(candidate_a, candidate_b, center_ms)
-    window = half_window_ms
-    while window >= 500.0:
-        if cancel_event.is_set():
-            return best_t, best_sep
-        step = (2 * window) / (samples - 1) if samples > 1 else 0
-        start = best_t - window
-        local_best_t, local_best_sep = best_t, best_sep
-        for k in range(samples):
-            t = start + k * step
-            sep = separation_km(candidate_a, candidate_b, t)
-            if sep < local_best_sep:
-                local_best_sep, local_best_t = sep, t
-        best_t, best_sep = local_best_t, local_best_sep
-        window /= 2.0
-    return best_t, best_sep
-
-
-def next_contacts(candidate_a, candidate_b, now_ms, contact_km, cancel_event, count=1):
-    """
-    Predicted contact window(s): {start_ms, end_ms, days, min_separation_km,
-    combined_radii_km}, soonest first. Returns [] if the pair never comes
-    within contact_km, None if cancelled mid-search.
-    """
-    syn_days = synodic_days(candidate_a, candidate_b)
-    syn_ms = syn_days * 86400000.0
-    if not math.isfinite(syn_ms) or syn_ms <= 0:
-        return []
-
-    scan_start = now_ms - 0.5 * syn_ms
-    scan_end = now_ms + 1.0 * syn_ms
-    step = (scan_end - scan_start) / (CONJUNCTION_SCAN_SAMPLES - 1)
-    best_t, best_sep = scan_start, math.inf
-    for k in range(CONJUNCTION_SCAN_SAMPLES):
-        if cancel_event.is_set():
-            return None
-        t = scan_start + k * step
-        sep = separation_km(candidate_a, candidate_b, t)
-        if sep < best_sep:
-            best_sep, best_t = sep, t
-
-    best_t, best_sep = _refine_minimum(
-        candidate_a, candidate_b, best_t, step, CONJUNCTION_SCAN_SAMPLES, cancel_event
-    )
-    if cancel_event.is_set():
-        return None
-
-    # Anchor: the most recent conjunction strictly before now.
-    t0 = best_t
-    while t0 >= now_ms:
-        t0 -= syn_ms
-
-    contacts = []
-    for k in range(MAX_CONJUNCTIONS_SCANNED):
-        if cancel_event.is_set():
-            return None
-        if len(contacts) >= count:
-            break
-        t_k = t0 + k * syn_ms
-        c_best_t, c_best_sep = _refine_minimum(
-            candidate_a, candidate_b, t_k, syn_ms / 4.0, CONJUNCTION_REFINE_SAMPLES, cancel_event
+def _position(chain, t_ms):
+    """Sum of the orbits in a chain: a binary member is its own orbit plus its
+    barycentre's. An empty chain is the stationary centre."""
+    x = y = z = 0.0
+    for orbit in chain:
+        days_elapsed = (t_ms - orbit["epoch_ms"]) / DAY_MS
+        p = orbital_state_vector(
+            orbit["a"], orbit["e"], orbit["argp"], orbit["inc"], orbit["node"],
+            orbit["mean_anomaly0"] + (days_elapsed / orbit["period"]) * 360.0,
         )
-        if cancel_event.is_set():
+        x, y, z = x + p[0], y + p[1], z + p[2]
+    return (x, y, z)
+
+
+def _max_speed(orbit):
+    """Periapsis speed in km/ms."""
+    e = _clamp_eccentricity(orbit["e"])
+    return (
+        2 * math.pi * orbit["a"] * AU_KM / (orbit["period"] * DAY_MS)
+        * math.sqrt((1 + e) / (1 - e))
+    )
+
+
+def _bisect(gap, outside, inside):
+    for _ in range(BISECT_ITERATIONS):
+        mid = (outside + inside) / 2.0
+        if gap(mid) <= 0:
+            inside = mid
+        else:
+            outside = mid
+    return inside
+
+
+def next_contact(chain_a, chain_b, band, now_ms, horizon_ms, edge_bound_ms, cancel_event):
+    """
+    The first contact window {start_ms, end_ms} where the centre separation
+    falls within band (min_km, max_km). Returns None if there is none before the
+    horizon or the search was cancelled.
+
+    The separation can't change faster than the sum of the orbital speeds, so
+    the search safely skips ahead by however long closing the gap would take.
+    """
+    min_km, max_km = band
+    speed = sum(_max_speed(o) for o in chain_a + chain_b)
+
+    def gap(t_ms):
+        sep = math.sqrt(_dist2(_position(chain_a, t_ms), _position(chain_b, t_ms)))
+        return max(sep - max_km, min_km - sep)
+
+    def edge(t_ms, direction):
+        # walk away from a time in contact until out of it, then bisect
+        inside = t_ms
+        while abs(inside - t_ms) < edge_bound_ms:
+            if cancel_event.is_set():
+                return inside
+            outside = inside + direction * MIN_STEP_MS
+            if gap(outside) > 0:
+                return _bisect(gap, outside, inside)
+            inside = outside
+        return inside
+
+    t, previous = now_ms, None
+    for _ in range(MAX_EVALUATIONS):
+        if cancel_event.is_set() or t > now_ms + horizon_ms:
             return None
-        if c_best_sep > contact_km:
-            continue
-        if c_best_t < now_ms - syn_ms / 2.0:
-            continue
-        if contacts and c_best_t <= contacts[-1]["end_ms"]:
-            continue
+        g = gap(t)
+        if g <= 0:
+            start_ms = edge(t, -1) if previous is None else _bisect(gap, previous, t)
+            return {"start_ms": start_ms, "end_ms": edge(t, 1)}
+        previous = t
+        t += max(g / speed, MIN_STEP_MS)
 
-        bound_ms = syn_ms / 2.0
-        start_ms = _find_window_edge(candidate_a, candidate_b, contact_km, c_best_t, -1, bound_ms, cancel_event)
-        end_ms = _find_window_edge(candidate_a, candidate_b, contact_km, c_best_t, 1, bound_ms, cancel_event)
-        if end_ms < now_ms:
-            continue
-
-        contacts.append({
-            "start_ms": start_ms,
-            "end_ms": end_ms,
-            "days": (start_ms - now_ms) / 86400000.0,
-            "min_separation_km": c_best_sep,
-            "combined_radii_km": contact_km,
-        })
-
-    return contacts
+    return None
 
 
 _TS_RE = re.compile(r"([+-]\d{2}):?(\d{2})?$")
@@ -364,10 +299,8 @@ def _radius_km(body):
     return body.get("radius")
 
 
-def _build_candidate(body):
-    if body.get("type") not in ("Planet", "Star"):
-        return None
-    if not body.get("parents"):
+def _build_orbit(body):
+    if body.get("type") not in ("Planet", "Star", "Barycentre"):
         return None
 
     a = body.get("semiMajorAxis")
@@ -380,20 +313,17 @@ def _build_candidate(body):
 
     if None in (a, e, period, inc, argp, node, mean_anomaly):
         return None
-    if a <= 0 or e < 0 or e >= 1 or not period:
+    if a <= 0 or e < 0 or e >= 1 or period <= 0:
         return None
 
-    epoch_ms = _parse_epoch_ms(body.get("updateTime"))
+    # Spansh records when the mean anomaly was measured, which can be older
+    # than the body's last update
+    timestamps = body.get("timestamps") or {}
+    epoch_ms = _parse_epoch_ms(timestamps.get("meanAnomaly") or body.get("updateTime"))
     if epoch_ms is None:
         return None
 
-    radius_km = _radius_km(body)
-    if not radius_km:
-        return None
-
     return {
-        "id": body.get("bodyId"),
-        "parent_key": str(body.get("parents")[0]),
         "a": a,
         "e": e,
         "inc": inc,
@@ -402,64 +332,227 @@ def _build_candidate(body):
         "period": period,
         "mean_anomaly0": mean_anomaly,
         "epoch_ms": epoch_ms,
-        "radius_km": radius_km,
     }
 
 
-def compute_system_collisions(bodies, now_ms, cancel_event, count=1):
+def scan_signature(bodies):
+    """Changes whenever there is something new to calculate."""
+    return frozenset(
+        body_id for body_id, body in bodies.items() if _build_orbit(body)
+    )
+
+
+def _parent_ids(bodies):
+    """bodyId -> id of what it orbits. Barycentres don't say, so theirs comes
+    from the parents list of anything orbiting inside them."""
+    parent_ids = {}
+    for body_id, body in bodies.items():
+        chain = body.get("parents") or []
+        ids = [list(parent.values())[0] for parent in chain]
+        if ids:
+            parent_ids[body_id] = ids[0]
+        for i in range(len(chain) - 1):
+            if "Null" in chain[i]:
+                parent_ids.setdefault(ids[i], ids[i + 1])
+    return parent_ids
+
+
+def _shapes(body):
+    """The solid body and each of its rings, as radial extents in km."""
+    shapes = []
+    radius = _radius_km(body)
+    if radius:
+        shapes.append({"ring": False, "inner": 0.0, "outer": radius})
+    for ring in body.get("rings") or []:
+        inner, outer = ring.get("innerRadius"), ring.get("outerRadius")
+        if "Belt" in ring.get("name", "") or not inner or not outer:
+            continue
+        # ring radii are in metres
+        shapes.append({"ring": True, "inner": inner / 1000.0, "outer": outer / 1000.0})
+    return shapes
+
+
+def contact_band(a, b):
+    """(min_km, max_km) of centre separation at which two shapes overlap. Rings
+    have a hole, so can be too close to touch."""
+    edge = (a["ring"] + b["ring"]) * RING_THICKNESS_KM / 2.0
+    if a["ring"] and b["ring"]:
+        min_km = a["inner"] + b["inner"]
+    else:
+        min_km = max(a["inner"] - b["outer"], b["inner"] - a["outer"])
+    return (max(0.0, min_km - edge), a["outer"] + b["outer"] + edge)
+
+
+class _System:
+    def __init__(self, bodies, cancel_event):
+        self.cancel_event = cancel_event
+        self.parent_ids = _parent_ids(bodies)
+        self.orbits = {}
+        self.shapes = {}
+        self.barycentres = set()
+        self.orbit_distances = {}
+        for body_id, body in bodies.items():
+            orbit = _build_orbit(body)
+            if orbit:
+                self.orbits[body_id] = orbit
+            if body.get("type") in ("Planet", "Star"):
+                shapes = _shapes(body)
+                if shapes:
+                    self.shapes[body_id] = shapes
+        # a barycentre we haven't scanned is still known from its members
+        for body in bodies.values():
+            for parent in body.get("parents") or []:
+                if "Null" in parent:
+                    self.barycentres.add(parent["Null"])
+
+    def reach_km(self, body_id):
+        """How far a body or binary extends from the point following its orbit."""
+        if body_id not in self.barycentres:
+            return max((s["outer"] for s in self.shapes.get(body_id, [])), default=0.0)
+        reach = 0.0
+        for member, parent in self.parent_ids.items():
+            if parent == body_id and member in self.orbits:
+                orbit = self.orbits[member]
+                swing = orbit["a"] * (1 + orbit["e"]) * AU_KM
+                reach = max(reach, swing + self.reach_km(member))
+        return reach
+
+    def orbits_in_reach(self, id_a, id_b, contact_km):
+        """Whether two orbits around the same point pass within contact_km."""
+        a, b = self.orbits.get(id_a), self.orbits.get(id_b)
+        if not a or not b:
+            return False
+        peri_a, apo_a = a["a"] * (1 - a["e"]), a["a"] * (1 + a["e"])
+        peri_b, apo_b = b["a"] * (1 - b["e"]), b["a"] * (1 + b["e"])
+        if (max(peri_a, peri_b) - min(apo_a, apo_b)) * AU_KM > contact_km:
+            return False
+
+        key = (id_a, id_b)
+        if key not in self.orbit_distances:
+            self.orbit_distances[key] = min_orbit_distance_km(a, b, self.cancel_event)
+        distance = self.orbit_distances[key]
+        return distance is not None and distance <= contact_km
+
+    def resolve(self, id_a, id_b):
+        """
+        How to time a pair of bodies: (chain_a, chain_b, carriers), where
+        carriers are the ids of the two orbits around a common point that bring
+        the pair together, or None when one body orbits the other. Returns None
+        for pairs that can't be predicted.
+        """
+        parent_a, parent_b = self.parent_ids.get(id_a), self.parent_ids.get(id_b)
+
+        if parent_a == id_b:
+            return ([self.orbits[id_a]], [], None) if id_a in self.orbits else None
+        if parent_b == id_a:
+            return ([], [self.orbits[id_b]], None) if id_b in self.orbits else None
+
+        # each body as itself, or stepped up to its barycentre if it's in a binary
+        binary_a = parent_a if parent_a in self.barycentres else None
+        binary_b = parent_b if parent_b in self.barycentres else None
+        for carrier_a, carrier_b in (
+            (id_a, id_b),
+            (binary_a, id_b),
+            (id_a, binary_b),
+            (binary_a, binary_b),
+        ):
+            if carrier_a is None or carrier_b is None or carrier_a == carrier_b:
+                continue
+            shared = self.parent_ids.get(carrier_a)
+            if shared is None or shared != self.parent_ids.get(carrier_b):
+                continue
+            chain_a = list(dict.fromkeys((id_a, carrier_a)))
+            chain_b = list(dict.fromkeys((id_b, carrier_b)))
+            if not all(i in self.orbits for i in chain_a + chain_b):
+                return None
+            return (
+                [self.orbits[i] for i in chain_a],
+                [self.orbits[i] for i in chain_b],
+                (carrier_a, carrier_b),
+            )
+        return None
+
+    def pair_contacts(self, id_a, id_b, now_ms, ringed=()):
+        """
+        The body contact and the ring contact of a pair, whichever it has.
+        ringed holds the bodies already known to have a ring contact.
+        """
+        resolved = self.resolve(id_a, id_b)
+        if not resolved:
+            return []
+        chain_a, chain_b, carriers = resolved
+        nested = len(chain_a) > 1 or len(chain_b) > 1
+        periods = [orbit["period"] for orbit in chain_a + chain_b]
+        locked = (
+            carriers is not None
+            and not nested
+            and abs(periods[0] - periods[1]) < 1e-6
+        )
+
+        if nested:
+            horizon = min(MAX_SLOW_PERIODS * max(periods), MAX_FAST_PERIODS * min(periods))
+        elif carriers is None or locked:
+            horizon = periods[0]  # repeats exactly every orbit
+        else:
+            horizon = MAX_CONJUNCTIONS / abs(1.0 / periods[0] - 1.0 / periods[1])
+        horizon = min(horizon, MAX_SEARCH_DAYS)
+
+        found = {}
+        for shape_a in self.shapes[id_a]:
+            for shape_b in self.shapes[id_b]:
+                if self.cancel_event.is_set():
+                    return []
+                ring = shape_a["ring"] or shape_b["ring"]
+                # one ring contact is enough to flag both bodies
+                if ring and (ring in found or (id_a in ringed and id_b in ringed)):
+                    continue
+                # one body orbiting another isn't a collision candidate, and
+                # equal periods (Trojans/rosettes) never lap each other
+                if not ring and (carriers is None or locked):
+                    continue
+                # rings between members of two binaries aren't predicted
+                if ring and len(chain_a) > 1 and len(chain_b) > 1:
+                    continue
+
+                band = contact_band(shape_a, shape_b)
+                if nested:
+                    # is it worth searching these two branches at all?
+                    reach = self.reach_km(carriers[0]) + self.reach_km(carriers[1])
+                    if not self.orbits_in_reach(carriers[0], carriers[1], reach):
+                        continue
+                elif carriers and not locked:
+                    if not self.orbits_in_reach(id_a, id_b, band[1]):
+                        continue
+
+                contact = next_contact(
+                    chain_a, chain_b, band, now_ms, horizon * DAY_MS,
+                    min(periods) * DAY_MS, self.cancel_event,
+                )
+                if contact:
+                    found[ring] = dict(contact, ring=ring)
+
+        return list(found.values())
+
+
+def compute_system_collisions(bodies, now_ms, cancel_event):
     """
     bodies: dict of bodyId -> body dict (same shape as CodexTypes.bodies).
-    Returns dict of bodyId -> [contact dict, ...] (each with a "partner_id"
-    key added), or None if cancelled before completion.
+    Returns dict of bodyId -> [{start_ms, end_ms, ring, partner_id}, ...], or
+    None if cancelled before completion.
     """
-    candidates = {}
-    for body_id, body in bodies.items():
-        candidate = _build_candidate(body)
-        if candidate:
-            candidates[body_id] = candidate
-
-    groups = {}
-    for body_id, candidate in candidates.items():
-        groups.setdefault(candidate["parent_key"], []).append(body_id)
+    system = _System(bodies, cancel_event)
+    ids = list(system.shapes)
 
     results = {}
-    for members in groups.values():
-        if len(members) < 2:
-            continue
-        for idx_a in range(len(members)):
-            for idx_b in range(idx_a + 1, len(members)):
-                if cancel_event.is_set():
-                    return None
-
-                id_a, id_b = members[idx_a], members[idx_b]
-                cand_a, cand_b = candidates[id_a], candidates[id_b]
-
-                # Step 0.1: equal periods are stable co-orbital
-                # configurations (Trojans/rosettes) - never lap each other.
-                if abs(cand_a["period"] - cand_b["period"]) < 1e-6:
-                    continue
-
-                # Step 0.2: radial band overlap (cheap pre-filter).
-                peri_a, apo_a = cand_a["a"] * (1 - cand_a["e"]), cand_a["a"] * (1 + cand_a["e"])
-                peri_b, apo_b = cand_b["a"] * (1 - cand_b["e"]), cand_b["a"] * (1 + cand_b["e"])
-                contact_km = cand_a["radius_km"] + cand_b["radius_km"]
-                if max(peri_a, peri_b) - min(apo_a, apo_b) > contact_km / AU_KM:
-                    continue
-
-                # Step 0.3: exact 3D orbit-curve minimum distance.
-                min_dist = min_orbit_distance_km(cand_a, cand_b, cancel_event)
-                if min_dist is None:
-                    return None
-                if min_dist > contact_km:
-                    continue
-
-                contacts = next_contacts(cand_a, cand_b, now_ms, contact_km, cancel_event, count=count)
-                if contacts is None:
-                    return None
-                if not contacts:
-                    continue
-
-                contact = contacts[0]
+    ringed = set()
+    for index, id_a in enumerate(ids):
+        for id_b in ids[index + 1:]:
+            contacts = system.pair_contacts(id_a, id_b, now_ms, ringed)
+            if cancel_event.is_set():
+                return None
+            for contact in contacts:
+                if contact["ring"]:
+                    ringed.update((id_a, id_b))
                 results.setdefault(id_a, []).append(dict(contact, partner_id=id_b))
                 results.setdefault(id_b, []).append(dict(contact, partner_id=id_a))
 
@@ -469,22 +562,19 @@ def compute_system_collisions(bodies, now_ms, cancel_event, count=1):
 class CollisionCalculator(threading.Thread):
     """Background thread wrapper, matching the codexName/poiTypes pattern
     already used elsewhere in codex.py. Cancel via the shared cancel_event
-    (e.g. on system change or plugin shutdown) - the coarse-grid search
-    checks it frequently and bails out promptly."""
+    (e.g. on system change or plugin shutdown) - the searches check it
+    frequently and bail out promptly."""
 
-    def __init__(self, bodies, cancel_event, callback, count=1):
+    def __init__(self, bodies, cancel_event, callback):
         threading.Thread.__init__(self, daemon=True)
         self.bodies = bodies
         self.cancel_event = cancel_event
         self.callback = callback
-        self.count = count
 
     def run(self):
         now_ms = time.time() * 1000.0
         try:
-            results = compute_system_collisions(
-                self.bodies, now_ms, self.cancel_event, count=self.count
-            )
+            results = compute_system_collisions(self.bodies, now_ms, self.cancel_event)
         except Exception as e:
             Debug.logger.error("Error computing collision predictions")
             Debug.logger.exception(e)
