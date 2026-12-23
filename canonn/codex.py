@@ -379,6 +379,31 @@ def journal2edsm(j):
     return e
 
 
+# ScanBaryCentre in the same shape as the barycentres in a Spansh dump, which
+# have no parents - the journal event doesn't carry them either
+
+
+def journal2barycentre(j):
+    e = {
+        "type": "Barycentre",
+        "bodyId": j.get("BodyID"),
+        "name": "{} barycentre {}".format(j.get("StarSystem"), j.get("BodyID")),
+        "orbitalInclination": j.get("OrbitalInclination"),
+        "argOfPeriapsis": j.get("Periapsis"),
+        "ascendingNode": j.get("AscendingNode"),
+        "orbitalEccentricity": j.get("Eccentricity"),
+        "meanAnomaly": j.get("MeanAnomaly"),
+        "updateTime": j.get("timestamp"),
+    }
+    # seconds to days and metres to AU, as in journal2edsm
+    if j.get("OrbitalPeriod"):
+        e["orbitalPeriod"] = j.get("OrbitalPeriod") / 24 / 60 / 60
+    if j.get("SemiMajorAxis"):
+        e["semiMajorAxis"] = j.get("SemiMajorAxis") / 149597870700
+
+    return e
+
+
 def surface_pressure(tag, value):
     if tag == "surfacePressure":
         return value * 100000
@@ -3284,47 +3309,16 @@ class CodexTypes:
             return self.light_seconds("radius", body.get("radius"))
         return None
 
-    @staticmethod
-    def _collision_candidate_ready(b):
-        # Mirror canonn.collision._build_candidate gating to decide when a (re)scan is needed.
-        if b.get("type") not in ("Planet", "Star") or not b.get("parents"):
-            return False
-
-        a = b.get("semiMajorAxis")
-        e = b.get("orbitalEccentricity")
-        period = b.get("orbitalPeriod")
-        if a is None or e is None or period is None:
-            return False
-        if a <= 0 or e < 0 or e >= 1 or not period:
-            return False
-
-        if (
-            b.get("orbitalInclination") is None
-            or b.get("argOfPeriapsis") is None
-            or b.get("ascendingNode") is None
-            or b.get("meanAnomaly") is None
-            or b.get("updateTime") is None
-        ):
-            return False
-
-        if b.get("type") == "Star":
-            return bool(b.get("solarRadius"))
-        return bool(b.get("radius"))
-
     @plugin_error
     def maybe_start_collision_scan(self, bodies):
-        # The 3D collision search is O(n^2) per sibling group with an
-        # expensive per-pair orbit-crossing test, so we only (re)run it in a
+        # The 3D collision search is O(n^2) in the number of bodies with an
+        # expensive per-pair orbit test, so we only (re)run it in a
         # background thread when the set of candidate bodies has changed -
         # never inline, and never on every journal/FSS tick.
         if self.collision_running:
             return
 
-        signature = frozenset(
-            body_id
-            for body_id, b in bodies.items()
-            if self._collision_candidate_ready(b)
-        )
+        signature = collision.scan_signature(bodies)
         if not signature or signature == self.collision_signature:
             return
 
@@ -3348,7 +3342,13 @@ class CodexTypes:
         contacts = self.collision_results.get(body.get("bodyId"))
         if not contacts:
             return
-        soonest = min(contacts, key=lambda c: c["start_ms"])
+        if any(c["ring"] for c in contacts):
+            self.add_poi("Tourist", "Colliding Ring", body_code)
+
+        body_contacts = [c for c in contacts if not c["ring"]]
+        if not body_contacts:
+            return
+        soonest = min(body_contacts, key=lambda c: c["start_ms"])
         now_ms = time.time() * 1000.0
         if soonest["start_ms"] <= now_ms <= soonest["end_ms"]:
             self.add_poi("Tourist", "Colliding Now", body_code)
@@ -4797,6 +4797,16 @@ class CodexTypes:
             # CodexTypes.bodycount = CodexTypes.fsscount
             self.allowed = True
             self.refreshPOIData(None)
+
+        if entry.get("event") == "ScanBaryCentre":
+            self.system = system
+
+            # no refresh needed: a barycentre has no POIs of its own and the
+            # scans of its members will trigger one
+            if not self.bodies:
+                self.bodies = {}
+            bd = journal2barycentre(entry)
+            self.bodies[bd.get("bodyId")] = bd
 
         if entry.get("event") == "Scan" and entry.get("ScanType") in (
             "Detailed",
