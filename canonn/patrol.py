@@ -445,7 +445,7 @@ class CanonnPatrol(Frame):
                     self.distance["text"] = "0ly"
                 # Set a short placeholder first so the widget (and wraplength)
                 # can stabilise and the window can resize, then update to full text.
-                full_text = self.nearest.get("instructions")
+                full_text = self.nearest.get("instructions") or ""
                 self.infolink["text"] = "."
                 self.infolink["url"] = self.parseurl(self.nearest.get("url"))
                 try:
@@ -485,14 +485,14 @@ class CanonnPatrol(Frame):
                     "EnableOverlayNearest": self.overlay_nearest_enabled,
                 }
                 # rating scrap
-                if len(self.infolink["text"].split("(Rating ")) > 1:
-                    rating = self.infolink["text"].split("(Rating ")[1].split("/")[0]
+                if len(full_text.split("(Rating ")) > 1:
+                    rating = full_text.split("(Rating ")[1].split("/")[0]
                 else:
                     rating = "N/A"
                 data = {
                     "system": self.nearest.get("system"),
                     "distance": self.distance["text"].replace("ly", ""),
-                    "text": self.infolink["text"],
+                    "text": full_text,
                     "rating": rating,
                 }
                 global overlay_settings
