@@ -445,7 +445,7 @@ class CanonnPatrol(Frame):
                     self.distance["text"] = "0ly"
                 # Set a short placeholder first so the widget (and wraplength)
                 # can stabilise and the window can resize, then update to full text.
-                full_text = self.nearest.get("instructions")
+                full_text = self.nearest.get("instructions") or ""
                 self.infolink["text"] = "."
                 self.infolink["url"] = self.parseurl(self.nearest.get("url"))
                 try:
